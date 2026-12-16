@@ -8,12 +8,17 @@ declare(strict_types=1);
  * Windows Görev Zamanlayıcı veya Linux cron ile tetiklenebilir (README'ye bakın).
  */
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require dirname(__DIR__) . '/src/bootstrap.php';
 
 $config = require dirname(__DIR__) . '/config/app.php';
 $container = App\Core\Container::fromConfig($config);
 
-$result = $container->scheduledTaskService()->run();
+try {
+    $result = $container->scheduledTaskService()->run();
+} catch (App\Exception\StorageUnavailableException $e) {
+    fwrite(STDERR, 'Veri deposuna ulaşılamadı: ' . $e->getMessage() . PHP_EOL);
+    exit(1);
+}
 
 printf(
     "[%s] Süresi dolan bekletme: %d, tamamlanan konaklama: %d\n",
@@ -21,6 +26,23 @@ printf(
     $result['expired'],
     $result['completed']
 );
+
+// NFR-10 / OWASP A09: son dakikalardaki HATA sayısı eşiği aşarsa yöneticilere tek bildirim
+try {
+    $notified = $container->logAlertService()->check();
+    if ($notified > 0) {
+        echo 'Günlük hata uyarısı gönderildi (yönetici: ' . $notified . ')' . PHP_EOL;
+    }
+} catch (Throwable $e) {
+    fwrite(STDERR, 'Günlük uyarısı denetlenemedi: ' . $e->getMessage() . PHP_EOL);
+}
+
+// NFR-15: istek gelmeyen kovalarda da süresi dolan IP özetleri silinir
+try {
+    $container->rateLimitStore()->purge($container->clock->now()->getTimestamp());
+} catch (Throwable $e) {
+    fwrite(STDERR, 'Hız sınırı sayaçları temizlenemedi: ' . $e->getMessage() . PHP_EOL);
+}
 
 // NFR-09: günde en az bir yedek (o gün yedek alınmamışsa alınır; son 7 yedek saklanır)
 try {
