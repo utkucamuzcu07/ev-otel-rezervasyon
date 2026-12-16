@@ -16,7 +16,9 @@ use App\Controller\ProfileController;
 use App\Controller\PropertyController;
 use App\Controller\ReservationController;
 use App\Controller\ReviewController;
+use App\Exception\StorageUnavailableException;
 use App\Repository\AmenityRepositoryInterface;
+use App\Repository\AnalyticsRepositoryInterface;
 use App\Repository\AuditLogRepositoryInterface;
 use App\Repository\BookableUnitRepositoryInterface;
 use App\Repository\CalendarRepositoryInterface;
@@ -24,6 +26,7 @@ use App\Repository\ComplaintRepositoryInterface;
 use App\Repository\DataSnapshotInterface;
 use App\Repository\FavoriteRepositoryInterface;
 use App\Repository\Json\JsonAmenityRepository;
+use App\Repository\Json\JsonAnalyticsRepository;
 use App\Repository\Json\JsonAuditLogRepository;
 use App\Repository\Json\JsonBookableUnitRepository;
 use App\Repository\Json\JsonCalendarRepository;
@@ -43,6 +46,28 @@ use App\Repository\Json\JsonReservationRepository;
 use App\Repository\Json\JsonReviewRepository;
 use App\Repository\Json\JsonTransactionManager;
 use App\Repository\Json\JsonUserRepository;
+use App\Repository\MySql\Migrator;
+use App\Repository\MySql\MySqlAmenityRepository;
+use App\Repository\MySql\MySqlAnalyticsRepository;
+use App\Repository\MySql\MySqlAuditLogRepository;
+use App\Repository\MySql\MySqlBookableUnitRepository;
+use App\Repository\MySql\MySqlCalendarRepository;
+use App\Repository\MySql\MySqlComplaintRepository;
+use App\Repository\MySql\MySqlDataSnapshot;
+use App\Repository\MySql\MySqlDatabase;
+use App\Repository\MySql\MySqlFavoriteRepository;
+use App\Repository\MySql\MySqlLoginAttemptRepository;
+use App\Repository\MySql\MySqlNotificationRepository;
+use App\Repository\MySql\MySqlPasswordResetTokenRepository;
+use App\Repository\MySql\MySqlPaymentRepository;
+use App\Repository\MySql\MySqlPhotoRepository;
+use App\Repository\MySql\MySqlPriceRuleRepository;
+use App\Repository\MySql\MySqlPricingRuleRepository;
+use App\Repository\MySql\MySqlPropertyRepository;
+use App\Repository\MySql\MySqlReservationRepository;
+use App\Repository\MySql\MySqlReviewRepository;
+use App\Repository\MySql\MySqlTransactionManager;
+use App\Repository\MySql\MySqlUserRepository;
 use App\Repository\LoginAttemptRepositoryInterface;
 use App\Repository\NotificationRepositoryInterface;
 use App\Repository\PasswordResetTokenRepositoryInterface;
@@ -56,9 +81,11 @@ use App\Repository\ReviewRepositoryInterface;
 use App\Repository\TransactionManagerInterface;
 use App\Repository\UserRepositoryInterface;
 use App\Router;
+use App\Service\AnalyticsService;
 use App\Service\AuditService;
 use App\Service\AuthService;
 use App\Service\AvailabilityService;
+use App\Service\CalendarImportService;
 use App\Service\BackupService;
 use App\Service\BookingConflictService;
 use App\Service\ComplaintService;
@@ -74,22 +101,28 @@ use App\Service\PhotoService;
 use App\Service\PriceRuleService;
 use App\Service\PricingService;
 use App\Service\PropertyService;
+use App\Service\RateLimiter;
 use App\Service\RefundService;
 use App\Service\ReportService;
 use App\Service\ReservationService;
 use App\Service\ReservationStateMachine;
 use App\Service\ReviewService;
+use App\Service\LogAlertService;
 use App\Service\ScheduledTaskService;
 use App\Service\UserService;
 use App\Support\ClockInterface;
+use App\Support\FileStore;
+use App\Support\LogAlertState;
+use App\Support\FileRateLimitStore;
 use App\Support\Logger;
+use App\Support\RateLimitStoreInterface;
 use App\Support\Settings;
 use App\Support\SystemClock;
 use InvalidArgumentException;
 
 /**
  * Nesnelerin birbirine bağlandığı tek yer (composition root).
- * Depo (repository) uygulaması yalnızca burada seçilir: Aşama 2'de JSON (Aşama 3'te MySQL eklenecek);
+ * Depo (repository) uygulaması "storage" ayarına göre JSON (Aşama 2) veya MySQL (Aşama 3) seçilir;
  * servisler ve controller'lar değişmez (tasarim.md kontrol sorusu).
  */
 final class Container
@@ -136,127 +169,172 @@ final class Container
         ));
     }
 
-    public function tx(): TransactionManagerInterface
+    /** Aşama 3 veri deposu: PDO + MySQL (EVOTEL_STORAGE=mysql). */
+    public function mysqlDatabase(): MySqlDatabase
     {
-        return $this->once('tx', fn (): TransactionManagerInterface => new JsonTransactionManager($this->jsonDatabase()));
+        return $this->once('mysqlDatabase', fn (): MySqlDatabase => new MySqlDatabase(
+            $this->settings->dbHost,
+            $this->settings->dbPort,
+            $this->settings->dbName,
+            $this->settings->dbUser,
+            $this->settings->dbPassword,
+            (int) ceil($this->settings->lockTimeoutSeconds),
+            $this->settings->lockRetries,
+        ));
     }
 
-    /** Tüm kayıtları siler, tablo dosyalarını korur (örnek veri yüklemeden önce ve testlerde). */
+    public function migrator(): Migrator
+    {
+        $dir = $this->settings->migrationsDir !== '' ? $this->settings->migrationsDir : dirname(__DIR__, 2) . '/database/migrations';
+
+        return $this->once('migrator', fn (): Migrator => new Migrator($this->mysqlDatabase(), $dir));
+    }
+
+    public function tx(): TransactionManagerInterface
+    {
+        return $this->once('tx', fn (): TransactionManagerInterface => $this->settings->usesMySql()
+            ? new MySqlTransactionManager($this->mysqlDatabase())
+            : new JsonTransactionManager($this->jsonDatabase()));
+    }
+
+    /** Tüm kayıtları siler, şemayı korur (örnek veri yüklemeden önce ve testlerde). */
     public function resetStorage(): void
     {
+        if ($this->settings->usesMySql()) {
+            $this->migrator()->truncateAll();
+
+            return;
+        }
         $this->jsonDatabase()->truncateAll();
     }
 
     /** Sunumda boş veriyle demo yapılmaz: depo boşsa (hiç kullanıcı yoksa) örnek veri yüklenmelidir. */
     public function needsDemoData(): bool
     {
-        return !is_file($this->settings->dataDir . '/users.json');
+        if (!$this->settings->usesMySql()) {
+            return !is_file($this->settings->dataDir . '/users.json');
+        }
+        $db = $this->mysqlDatabase();
+        if (!$db->hasTable('users')) {
+            throw new StorageUnavailableException('Veritabanı tabloları bulunamadı. Önce "php bin/migrate.php" komutunu çalıştırın.');
+        }
+
+        return !$db->hasRows('users');
     }
 
     /**
-     * Repository deseni: servisler yalnızca depo arayüzünü bilir. Aşama 2'de her arayüzün JSON uygulaması
-     * kullanılır; Aşama 3'te aynı arayüzün MySQL uygulaması eklenip seçim yalnızca burada yapılacaktır.
+     * Repository deseni: her depo arayüzünün iki uygulaması vardır (JSON ve MySQL). Hangisinin
+     * kullanılacağına yalnızca burada, "storage" ayarına göre karar verilir; servisler farkı bilmez.
      *
      * @template T of object
      * @param class-string<T> $interface
      * @param class-string<T> $json
+     * @param class-string<T> $mysql
      * @return T
      */
-    private function repository(string $interface, string $json): object
+    private function repository(string $interface, string $json, string $mysql): object
     {
-        return $this->once($interface, fn (): object => new $json($this->jsonDatabase()));
+        return $this->once($interface, fn (): object => $this->settings->usesMySql()
+            ? new $mysql($this->mysqlDatabase())
+            : new $json($this->jsonDatabase()));
     }
 
     public function logger(): Logger
     {
-        return $this->once('logger', fn (): Logger => new Logger($this->settings->logFile, $this->clock));
+        return $this->once('logger', fn (): Logger => new Logger($this->settings->logFile, $this->clock, $this->settings->logMaxBytes, $this->settings->logMaxFiles));
     }
 
-    // ------------------------------------------------------------ depolar (Aşama 2: JSON)
+    // ------------------------------------------------------------ depolar (JSON veya MySQL)
 
     public function users(): UserRepositoryInterface
     {
-        return $this->repository(UserRepositoryInterface::class, JsonUserRepository::class);
+        return $this->repository(UserRepositoryInterface::class, JsonUserRepository::class, MySqlUserRepository::class);
     }
 
     public function loginAttempts(): LoginAttemptRepositoryInterface
     {
-        return $this->repository(LoginAttemptRepositoryInterface::class, JsonLoginAttemptRepository::class);
+        return $this->repository(LoginAttemptRepositoryInterface::class, JsonLoginAttemptRepository::class, MySqlLoginAttemptRepository::class);
     }
 
     public function resetTokens(): PasswordResetTokenRepositoryInterface
     {
-        return $this->repository(PasswordResetTokenRepositoryInterface::class, JsonPasswordResetTokenRepository::class);
+        return $this->repository(PasswordResetTokenRepositoryInterface::class, JsonPasswordResetTokenRepository::class, MySqlPasswordResetTokenRepository::class);
     }
 
     public function properties(): PropertyRepositoryInterface
     {
-        return $this->repository(PropertyRepositoryInterface::class, JsonPropertyRepository::class);
+        return $this->repository(PropertyRepositoryInterface::class, JsonPropertyRepository::class, MySqlPropertyRepository::class);
     }
 
     public function units(): BookableUnitRepositoryInterface
     {
-        return $this->repository(BookableUnitRepositoryInterface::class, JsonBookableUnitRepository::class);
+        return $this->repository(BookableUnitRepositoryInterface::class, JsonBookableUnitRepository::class, MySqlBookableUnitRepository::class);
     }
 
     public function amenities(): AmenityRepositoryInterface
     {
-        return $this->repository(AmenityRepositoryInterface::class, JsonAmenityRepository::class);
+        return $this->repository(AmenityRepositoryInterface::class, JsonAmenityRepository::class, MySqlAmenityRepository::class);
     }
 
     public function photos(): PhotoRepositoryInterface
     {
-        return $this->repository(PhotoRepositoryInterface::class, JsonPhotoRepository::class);
+        return $this->repository(PhotoRepositoryInterface::class, JsonPhotoRepository::class, MySqlPhotoRepository::class);
     }
 
     public function calendar(): CalendarRepositoryInterface
     {
-        return $this->repository(CalendarRepositoryInterface::class, JsonCalendarRepository::class);
+        return $this->repository(CalendarRepositoryInterface::class, JsonCalendarRepository::class, MySqlCalendarRepository::class);
     }
 
     public function priceRules(): PriceRuleRepositoryInterface
     {
-        return $this->repository(PriceRuleRepositoryInterface::class, JsonPriceRuleRepository::class);
+        return $this->repository(PriceRuleRepositoryInterface::class, JsonPriceRuleRepository::class, MySqlPriceRuleRepository::class);
     }
 
     public function pricingRules(): PricingRuleRepositoryInterface
     {
-        return $this->repository(PricingRuleRepositoryInterface::class, JsonPricingRuleRepository::class);
+        return $this->repository(PricingRuleRepositoryInterface::class, JsonPricingRuleRepository::class, MySqlPricingRuleRepository::class);
     }
 
     public function reservations(): ReservationRepositoryInterface
     {
-        return $this->repository(ReservationRepositoryInterface::class, JsonReservationRepository::class);
+        return $this->repository(ReservationRepositoryInterface::class, JsonReservationRepository::class, MySqlReservationRepository::class);
     }
 
     public function payments(): PaymentRepositoryInterface
     {
-        return $this->repository(PaymentRepositoryInterface::class, JsonPaymentRepository::class);
+        return $this->repository(PaymentRepositoryInterface::class, JsonPaymentRepository::class, MySqlPaymentRepository::class);
     }
 
     public function reviews(): ReviewRepositoryInterface
     {
-        return $this->repository(ReviewRepositoryInterface::class, JsonReviewRepository::class);
+        return $this->repository(ReviewRepositoryInterface::class, JsonReviewRepository::class, MySqlReviewRepository::class);
     }
 
     public function favorites(): FavoriteRepositoryInterface
     {
-        return $this->repository(FavoriteRepositoryInterface::class, JsonFavoriteRepository::class);
+        return $this->repository(FavoriteRepositoryInterface::class, JsonFavoriteRepository::class, MySqlFavoriteRepository::class);
     }
 
     public function notifications(): NotificationRepositoryInterface
     {
-        return $this->repository(NotificationRepositoryInterface::class, JsonNotificationRepository::class);
+        return $this->repository(NotificationRepositoryInterface::class, JsonNotificationRepository::class, MySqlNotificationRepository::class);
     }
 
     public function complaints(): ComplaintRepositoryInterface
     {
-        return $this->repository(ComplaintRepositoryInterface::class, JsonComplaintRepository::class);
+        return $this->repository(ComplaintRepositoryInterface::class, JsonComplaintRepository::class, MySqlComplaintRepository::class);
     }
 
     public function auditLogs(): AuditLogRepositoryInterface
     {
-        return $this->repository(AuditLogRepositoryInterface::class, JsonAuditLogRepository::class);
+        return $this->repository(AuditLogRepositoryInterface::class, JsonAuditLogRepository::class, MySqlAuditLogRepository::class);
+    }
+
+    /** Yönetici analiz sorguları (JOIN + pencere fonksiyonu). */
+    public function analytics(): AnalyticsRepositoryInterface
+    {
+        return $this->repository(AnalyticsRepositoryInterface::class, JsonAnalyticsRepository::class, MySqlAnalyticsRepository::class);
     }
 
     // ------------------------------------------------------------ servisler
@@ -311,6 +389,21 @@ final class Container
             $this->tx(),
             $this->auditService(),
             $this->clock,
+            $this->settings,
+        ));
+    }
+
+    public function calendarImportService(): CalendarImportService
+    {
+        return $this->once('calendarImportService', fn (): CalendarImportService => new CalendarImportService(
+            $this->availabilityService(),
+            $this->properties(),
+            $this->units(),
+            $this->tx(),
+            $this->fileStore(),
+            $this->clock,
+            $this->settings,
+            PHP_SAPI !== 'cli', // CLI'da HTTP yüklemesi yoktur; testler geçici dosya verebilsin
         ));
     }
 
@@ -328,6 +421,7 @@ final class Container
             $this->pricingRules(),
             $this->tx(),
             $this->auditService(),
+            $this->settings,
         ));
     }
 
@@ -387,7 +481,7 @@ final class Container
     {
         return $this->once('mailer', fn (): MailerInterface => $this->settings->usesSmtp()
             ? $this->smtpMailer()
-            : new FileMailer($this->settings->mailDir, $this->clock));
+            : new FileMailer($this->settings->mailDir, $this->clock, $this->fileStore()));
     }
 
     public function smtpMailer(): SmtpMailer
@@ -412,7 +506,14 @@ final class Container
         return $this->once('mailbox', fn (): FileMailbox => new FileMailbox(
             $this->settings->mailDir,
             $this->settings->mailInbox && !$this->settings->usesSmtp(),
+            $this->fileStore(),
         ));
+    }
+
+    /** Servis katmanının dosya G/Ç'si (yedek, simüle posta kutusu). */
+    public function fileStore(): FileStore
+    {
+        return $this->once('fileStore', fn (): FileStore => new FileStore());
     }
 
     public function authService(): AuthService
@@ -427,6 +528,25 @@ final class Container
             $this->settings,
             $this->logger(),
         ));
+    }
+
+    /** IP bazlı hız sınırı sayaçları: veri deposu kipinden bağımsız tek dosya uygulaması (ER'ye tablo eklenmez). */
+    public function rateLimitStore(): RateLimitStoreInterface
+    {
+        $dir = $this->settings->rateLimitDir !== '' ? $this->settings->rateLimitDir : dirname(__DIR__, 2) . '/storage/ratelimit';
+
+        return $this->once('rateLimitStore', fn (): RateLimitStoreInterface => new FileRateLimitStore($dir, $this->settings->rateLimitMaxEntries));
+    }
+
+    public function rateLimiter(): RateLimiter
+    {
+        return $this->once('rateLimiter', function (): RateLimiter {
+            $store = $this->rateLimitStore();
+            // IP özetlerinin HMAC tuzu depo dizininde tutulur (dosya deposu dışındaki bir uygulamada tuz boştur).
+            $secret = $store instanceof FileRateLimitStore ? $store->secret() : '';
+
+            return new RateLimiter($store, $this->clock, $this->settings->rateLimits, $secret);
+        });
     }
 
     public function userService(): UserService
@@ -470,7 +590,18 @@ final class Container
 
     public function reportService(): ReportService
     {
-        return $this->once('reportService', fn (): ReportService => new ReportService($this->properties(), $this->units(), $this->reservations()));
+        return $this->once('reportService', fn (): ReportService => new ReportService($this->properties(), $this->units(), $this->reservations(), $this->settings->reportMaxDays));
+    }
+
+    public function analyticsService(): AnalyticsService
+    {
+        return $this->once('analyticsService', fn (): AnalyticsService => new AnalyticsService(
+            $this->analytics(),
+            $this->settings->analysisMinReservations,
+            $this->settings->analysisTopN,
+            $this->settings->analysisTrendMonths,
+            $this->settings->reportMaxDays,
+        ));
     }
 
     public function photoService(): PhotoService
@@ -482,13 +613,14 @@ final class Container
             $this->tx(),
             $this->settings->uploadDir,
             $this->settings->uploadMaxBytes,
+            $this->settings->photoMaxPerProperty,
         ));
     }
 
     /** Tüm tabloların tutarlı anlık görüntüsü (yedekleme). */
     public function dataSnapshot(): DataSnapshotInterface
     {
-        return $this->repository(DataSnapshotInterface::class, JsonDataSnapshot::class);
+        return $this->repository(DataSnapshotInterface::class, JsonDataSnapshot::class, MySqlDataSnapshot::class);
     }
 
     /** NFR-09: yedek alma / geri yükleme (depodan bağımsız). */
@@ -499,9 +631,23 @@ final class Container
         return $this->once('backupService', fn (): BackupService => new BackupService(
             $this->dataSnapshot(),
             $dir,
-            'json',
+            $this->settings->storage,
             $this->clock,
             $this->logger(),
+            $this->fileStore(),
+        ));
+    }
+
+    public function logAlertService(): LogAlertService
+    {
+        return $this->once('logAlertService', fn (): LogAlertService => new LogAlertService(
+            $this->logger(),
+            $this->users(),
+            $this->notificationService(),
+            $this->clock,
+            new LogAlertState(dirname($this->settings->logFile) . '/uyari-durumu.txt'),
+            $this->settings->logAlertWindowMinutes,
+            $this->settings->logAlertThreshold,
         ));
     }
 
@@ -519,7 +665,7 @@ final class Container
 
     public function session(): Session
     {
-        return $this->once('session', fn (): Session => new Session($this->settings->sessionTimeoutMinutes));
+        return $this->once('session', fn (): Session => new Session($this->settings->sessionTimeoutMinutes, $this->settings->sessionSameSite));
     }
 
     public function csrf(): Csrf
@@ -558,7 +704,7 @@ final class Container
         return match ($class) {
             ApiController::class => new ApiController($v, $s, $a, $this->reservationService(), $this->clock),
             HomeController::class => new HomeController($v, $s, $a, $this->propertyService()),
-            AuthController::class => new AuthController($v, $s, $a, $this->authService()),
+            AuthController::class => new AuthController($v, $s, $a, $this->authService(), $this->clock, $this->settings->appUrl),
             MailboxController::class => new MailboxController($v, $s, $a, $this->mailbox()),
             PropertyController::class => new PropertyController(
                 $v,
@@ -594,6 +740,7 @@ final class Container
                 $this->reservationService(),
                 $this->reportService(),
                 $this->clock,
+                $this->calendarImportService(),
             ),
             AdminController::class => new AdminController(
                 $v,
@@ -604,6 +751,7 @@ final class Container
                 $this->complaintService(),
                 $this->reviewService(),
                 $this->reportService(),
+                $this->analyticsService(),
                 $this->auditService(),
                 $this->scheduledTaskService(),
                 $this->consistencyAuditService(),

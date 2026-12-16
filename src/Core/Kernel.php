@@ -11,9 +11,11 @@ use App\Exception\InvalidTransitionException;
 use App\Exception\MailDeliveryException;
 use App\Exception\NotFoundException;
 use App\Exception\StorageUnavailableException;
+use App\Exception\TooManyRequestsException;
 use App\Exception\ValidationException;
 use App\Model\Role;
 use App\Seed\DemoSeeder;
+use ErrorException;
 use Throwable;
 
 /**
@@ -24,6 +26,17 @@ use Throwable;
  */
 final class Kernel
 {
+    /** "@" işlecinin susturamadığı hata düzeyleri. */
+    private const UNSILENCEABLE = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
+
+    /** IP bazlı hız sınırı uygulanan POST yolları => config/app.php 'hiz_siniri' kovası (NFR-15). */
+    private const RATE_LIMITED_POSTS = [
+        '/giris' => 'giris',
+        '/kayit' => 'kayit',
+        '/parola-sifirla' => 'sifre_sifirlama',
+        '/rezervasyon' => 'rezervasyon',
+    ];
+
     /** İstek /api/ ile başlıyorsa yanıtlar (hatalar dahil) JSON'dur. */
     private bool $api = false;
 
@@ -36,6 +49,32 @@ final class Kernel
 
     public function handle(Request $request): Response
     {
+        set_error_handler(self::warningToException(...));
+        try {
+            return $this->dispatch($request);
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /**
+     * PHP uyarısı (warning, notice) sayfaya dosya yolu ve satır numarasıyla basılmaz: istisnaya çevrilir, ayrıntısı
+     * günlüğe yazılır, kullanıcı genel hata sayfasını görür (H-05; ödev 4. bölüm). "@" ile bilerek susturulan
+     * uyarılara ve kullanımdan kalkma (deprecation) bildirimlerine dokunulmaz.
+     */
+    public static function warningToException(int $level, string $message, string $file = '', int $line = 0): bool
+    {
+        // "@" ile susturulan ifadede error_reporting() yalnızca bastırılamayan düzeyleri taşır (PHP 8).
+        $silenced = (error_reporting() & ~self::UNSILENCEABLE) === 0;
+        if ($silenced || $level === E_DEPRECATED || $level === E_USER_DEPRECATED) {
+            return false;
+        }
+
+        throw new ErrorException($message, 0, $level, $file, $line);
+    }
+
+    private function dispatch(Request $request): Response
+    {
         $view = $this->container->view($request->basePath);
         $session = $this->container->session();
         $auth = $this->container->auth();
@@ -46,7 +85,8 @@ final class Kernel
         try {
             $this->ensureDemoData();
             $session->start($request->isHttps());
-            $now = $this->container->clock->now()->getTimestamp();
+            $nowDate = $this->container->clock->now();
+            $now = $nowDate->getTimestamp();
 
             // Bonus: uzun süre işlem yapılmayan oturum kapatılır.
             if ($auth->check() && $session->isTimedOut($now)) {
@@ -60,15 +100,19 @@ final class Kernel
 
                 return $this->secure(Response::redirect($view->url('/giris')));
             }
-            // Kendiliğinden yenilenen sayfa bölümleri (/parca/...) kullanıcı işlemi sayılmaz;
+            // Kendiliğinden yenilenen bölümler (/parca/... HTML ve GET /api/... JSON) kullanıcı işlemi sayılmaz;
             // yoksa açık bırakılan bir sekme oturumu canlı tutar ve zaman aşımı hiç çalışmaz.
-            if (!$this->fragment) {
+            if (!$this->fragment && !($this->api && $request->method === 'GET')) {
                 $session->touch($now);
             }
 
             $view->share('csrfToken', $this->container->csrf()->token());
             $view->share('currentUser', $auth->user());
             $view->share('currentPath', $request->path);
+            $view->share('currentUrl', $request->fullPath()); // satır içi formların dönüş adresi (donus)
+            // Sayfanın altındaki oturum sayacı: bu istekten sonra oturumun kapanmasına kalan süre
+            $view->share('sessionRemaining', $session->remainingSeconds($now));
+            $view->share('clockNow', $nowDate);
             $view->share('appName', $this->container->settings->appName);
             // FR-04: e-posta modu ve (yalnızca bu bilgisayardan) simüle posta kutusu bağlantısı
             $view->share('mailMode', $this->container->settings->mailDriver);
@@ -90,6 +134,11 @@ final class Kernel
             // Durum değiştiren her POST isteği CSRF jetonu taşımalıdır (NFR-14).
             if ($request->isPost() && !$this->container->csrf()->verify($request->input('_csrf'))) {
                 return $this->secure($this->error($view, 419, 'Güvenlik doğrulaması başarısız', 'Form süresi dolmuş olabilir. Lütfen sayfayı yenileyip tekrar deneyin.'));
+            }
+
+            // Kaba kuvvet ve kötüye kullanım: IP başına sabit pencere hız sınırı (girişteki e-posta kilidine ek).
+            if ($request->isPost() && isset(self::RATE_LIMITED_POSTS[$request->path])) {
+                $this->container->rateLimiter()->hit(self::RATE_LIMITED_POSTS[$request->path], $request->clientIp());
             }
 
             // Rota bazlı yetki (FR-05): arayüzde gizli olsa bile doğrudan istek de reddedilir.
@@ -122,6 +171,11 @@ final class Kernel
         } catch (ConflictException | InvalidTransitionException $e) {
             // Aynı anda yapılan iki işlemden geç kalanı: tarih az önce doldu ya da durum az önce değişti.
             return $this->secure($this->error($view, 409, 'İşlem tamamlanamadı', $e->getMessage()));
+        } catch (TooManyRequestsException $e) {
+            $response = $this->error($view, 429, 'Çok fazla istek', $e->getMessage());
+            $response->headers['Retry-After'] = (string) $e->retryAfterSeconds;
+
+            return $this->secure($response);
         } catch (BusyException $e) {
             return $this->secure($this->error($view, 503, 'Yoğunluk', $e->getMessage()));
         } catch (MailDeliveryException $e) {
@@ -192,11 +246,14 @@ final class Kernel
         return $response;
     }
 
-    /** Sunumda boş veriyle demo yapılmaz: veri klasörü boşsa örnek veri bir kez yüklenir. */
+    /**
+     * Sunumda boş veriyle demo yapılmaz: veri klasörü boşsa örnek veri bir kez yüklenir. Burada yalnızca
+     * el yapımı demo verisi yüklenir; büyük hacimli sentetik veri `composer seed` ile eklenir (istek süresine sığmaz).
+     */
     private function ensureDemoData(): void
     {
         if ($this->container->needsDemoData()) {
-            (new DemoSeeder($this->container))->run();
+            (new DemoSeeder($this->container))->run(synthetic: false);
             $this->container->logger()->info('ornek_veri_yuklendi');
         }
     }

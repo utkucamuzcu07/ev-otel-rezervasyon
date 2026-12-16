@@ -189,7 +189,7 @@ final class JsonReservationRepository implements ReservationRepositoryInterface
 
     public function reportRows(?int $ownerId, DateRange $period): array
     {
-        // reservations ⋈ bookable_units ⋈ properties ⟕ payments (Aşama 3'te aynı birleştirme SQL JOIN ile yazılacak)
+        // reservations ⋈ bookable_units ⋈ properties ⟕ payments (SQL'i: MySqlReservationRepository::reportRows)
         $ownerOfProperty = [];
         foreach ($this->db->select('properties') as $property) {
             $ownerOfProperty[(int) $property['id']] = (int) $property['owner_id'];
