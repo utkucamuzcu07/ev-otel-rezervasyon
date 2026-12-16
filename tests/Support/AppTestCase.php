@@ -41,6 +41,7 @@ abstract class AppTestCase extends TestCase
     protected FrozenClock $clock;
     protected string $dir;
 
+    private static bool $mysqlSchemaReady = false;
 
     protected function setUp(): void
     {
@@ -48,6 +49,34 @@ abstract class AppTestCase extends TestCase
         mkdir($this->dir . '/data', 0777, true);
         $this->clock = new FrozenClock('2026-11-01 10:00:00');
         $this->c = new Container($this->settings(), $this->clock);
+        if ($this->c->settings->usesMySql()) {
+            // Şema süreç başına bir kez sıfırdan kurulur (migration'lar da böylece test edilir); her test boş tablolarla başlar.
+            if (!self::$mysqlSchemaReady) {
+                $this->c->mysqlDatabase()->createDatabaseIfMissing();
+                $this->c->migrator()->fresh();
+                self::disableCleanupEvent($this->c);
+                self::$mysqlSchemaReady = true;
+            }
+            $this->c->resetStorage();
+        }
+    }
+
+    /**
+     * Günlük temizlik olayı (ev_temizlik, 005) sunucu saatindeki NOW() ile çalışır; testlerin FrozenClock ile yazdığı
+     * jeton ve kilit satırlarını (2026-11) silebilir. Test veritabanında (adı _test ile biter) olay kapatılır; gövdesi
+     * MySqlAdvancedObjectsTest içinde elle çalıştırılarak denenir. migrator->fresh() yeniden ENABLE oluşturduğu için
+     * her fresh() sonrası çağrılır.
+     */
+    public static function disableCleanupEvent(Container $c): void
+    {
+        $name = $c->settings->dbName;
+        if (!str_ends_with($name, "_test")) {
+            return;
+        }
+        $exists = $c->mysqlDatabase()->one("SELECT 1 AS n FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE() AND EVENT_NAME = ?", ["ev_temizlik"]);
+        if ($exists !== null) {
+            $c->mysqlDatabase()->exec("ALTER EVENT ev_temizlik DISABLE");
+        }
     }
 
     protected function tearDown(): void
@@ -60,9 +89,18 @@ abstract class AppTestCase extends TestCase
         return TestSettings::create($this->dir);
     }
 
-    /** Tablonun depodaki ham içeriği (JSON dosyası); "düz metin saklanmıyor" kontrolleri için. */
+    protected function usesMySql(): bool
+    {
+        return $this->c->settings->usesMySql();
+    }
+
+    /** Tablonun depodaki ham içeriği (JSON dosyası veya MySQL satırları); "düz metin saklanmıyor" kontrolleri için. */
     protected function rawTable(string $table): string
     {
+        if ($this->usesMySql()) {
+            return (string) json_encode($this->c->mysqlDatabase()->select('SELECT * FROM `' . $table . '`'), JSON_UNESCAPED_UNICODE);
+        }
+
         return (string) file_get_contents($this->dir . '/data/' . $table . '.json');
     }
 
