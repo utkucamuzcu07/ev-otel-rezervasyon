@@ -42,7 +42,12 @@ final class ProfileController extends Controller
         try {
             $this->users->updateProfile($this->userId(), $request->input('ad'), $request->input('soyad'));
         } catch (ValidationException $e) {
-            return $this->render('profile/edit', ['title' => 'Profilim', 'errors' => $e->errors(), 'passwordErrors' => []], 422);
+            return $this->render('profile/edit', [
+                'title' => 'Profilim',
+                'errors' => $e->errors(),
+                'passwordErrors' => [],
+                'old' => ['ad' => $request->input('ad'), 'soyad' => $request->input('soyad')],
+            ], 422);
         }
         $this->flash('success', 'Profil bilgileriniz güncellendi.');
 
@@ -79,6 +84,7 @@ final class ProfileController extends Controller
     public function toggleFavorite(Request $request, string $id): Response
     {
         $isFavorite = $this->favorites->toggle($this->userId(), (int) $id);
+        $returnTo = $this->returnPath($request, '/favoriler');
         if ($request->header('X-Requested-With') === 'fetch') {
             $this->session->close();
 
@@ -86,12 +92,12 @@ final class ProfileController extends Controller
             return $this->fragment('partials/favorite_button', [
                 'propertyId' => (int) $id,
                 'isFavorite' => $isFavorite,
-                'currentPath' => $this->safePath($request->input('donus'), '/favoriler'),
+                'currentPath' => $returnTo,
             ]);
         }
         $this->flash('success', $isFavorite ? 'İlan favorilerinize eklendi.' : 'İlan favorilerinizden çıkarıldı.');
 
-        return $this->redirect($this->safePath($request->input('donus'), '/favoriler'));
+        return $this->redirect($returnTo);
     }
 
     public function notifications(Request $request): Response

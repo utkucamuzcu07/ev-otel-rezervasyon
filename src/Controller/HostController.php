@@ -22,6 +22,7 @@ use App\Model\RoomType;
 use App\Model\UnitStatus;
 use App\Model\ValueType;
 use App\Service\AvailabilityService;
+use App\Service\CalendarImportService;
 use App\Service\Dto\PropertyInput;
 use App\Service\PhotoService;
 use App\Service\PriceRuleService;
@@ -32,6 +33,7 @@ use App\Service\ReservationService;
 use App\Support\ClockInterface;
 use App\Support\DateRange;
 use App\Support\Decimal;
+use BackedEnum;
 use DateTimeImmutable;
 use InvalidArgumentException;
 
@@ -50,6 +52,7 @@ final class HostController extends Controller
         private readonly ReservationService $reservations,
         private readonly ReportService $reports,
         private readonly ClockInterface $clock,
+        private readonly CalendarImportService $calendarImport,
     ) {
         parent::__construct($view, $session, $auth);
     }
@@ -150,9 +153,9 @@ final class HostController extends Controller
     {
         $unitId = $request->nullableInt('birim_id');
         $roomType = RoomType::tryFrom($request->input('oda_tipi'));
-        $status = UnitStatus::tryFrom($request->input('durum')) ?? UnitStatus::Aktif;
         $price = $request->input('fiyat');
         try {
+            $status = $this->choice($request, 'durum', UnitStatus::class, UnitStatus::Aktif);
             if ($roomType === null) {
                 throw ValidationException::single('oda_tipi', 'Oda tipi seçin.');
             }
@@ -203,7 +206,7 @@ final class HostController extends Controller
                         $unitId,
                         $request->int('en_az_gece'),
                         $this->decimal($request->input('deger'), 'deger'),
-                        ValueType::tryFrom($request->input('deger_turu')) ?? ValueType::Yuzde,
+                        $this->choice($request, 'deger_turu', ValueType::class, ValueType::Yuzde),
                     );
                     break;
                 case 'vergi':
@@ -211,8 +214,8 @@ final class HostController extends Controller
                         $hostId,
                         $propertyId,
                         $request->input('ad'),
-                        PricingRuleType::tryFrom($request->input('tur')) ?? PricingRuleType::Vergi,
-                        CalcMethod::tryFrom($request->input('hesap')) ?? CalcMethod::Yuzde,
+                        $this->choice($request, 'tur', PricingRuleType::class, PricingRuleType::Vergi),
+                        $this->choice($request, 'hesap', CalcMethod::class, CalcMethod::Yuzde),
                         $this->decimal($request->input('deger'), 'deger'),
                     );
                     break;
@@ -243,6 +246,7 @@ final class HostController extends Controller
             'units' => $this->properties->unitsOf($this->userId(), (int) $id),
             'photos' => $this->photos->forProperty((int) $id),
             'errors' => [],
+            'old' => [],
         ]);
     }
 
@@ -265,6 +269,7 @@ final class HostController extends Controller
                 'units' => $this->properties->unitsOf($hostId, (int) $id),
                 'photos' => $this->photos->forProperty((int) $id),
                 'errors' => $e->errors(),
+                'old' => ['birim' => $request->input('birim')],
             ], 422);
         }
         $this->flash('success', $request->input('islem') === 'yukle' ? 'Fotoğraf yüklendi.' : 'Fotoğraflar güncellendi.');
@@ -291,7 +296,7 @@ final class HostController extends Controller
                 $unitId,
                 $this->date($request->input('baslangic'), 'baslangic'),
                 $this->date($request->input('bitis'), 'bitis'),
-                CalendarStatus::tryFrom($request->input('durum')) ?? CalendarStatus::Acik,
+                $this->choice($request, 'durum', CalendarStatus::class, CalendarStatus::Acik),
                 $price === '' ? null : Decimal::toInt($price),
             );
         } catch (ValidationException $e) {
@@ -300,6 +305,25 @@ final class HostController extends Controller
         $this->flash('success', $count . ' gece için takvim güncellendi.');
 
         return $this->redirect('/panel/takvim', ['ilan' => $request->input('ilan'), 'birim' => $unitId, 'ay' => substr($request->input('baslangic'), 0, 7)]);
+    }
+
+    /** FR-22 (genişletme): takvim istisnalarını CSV ile toplu içe aktarma; hepsi-ya-hiç. */
+    public function importCalendarCsv(Request $request): Response
+    {
+        try {
+            $count = $this->calendarImport->importUpload($this->userId(), $request->file('csv'));
+        } catch (ValidationException $e) {
+            return $this->calendarPage($request, $e->errors(), $request->post, 422);
+        }
+        $this->flash('success', $count . ' satır içe aktarıldı.');
+
+        return $this->redirect('/panel/takvim', ['ilan' => $request->input('ilan'), 'birim' => $request->input('birim')]);
+    }
+
+    /** Örnek CSV: başlık + sahibin gerçek birimlerinden iki satır. */
+    public function sampleCalendarCsv(Request $request): Response
+    {
+        return Response::csv('takvim-ornek.csv', $this->calendarImport->sampleRows($this->userId()));
     }
 
     public function reservations(Request $request): Response
@@ -344,10 +368,10 @@ final class HostController extends Controller
             $this->reservations->reject($no, $this->userId(), $request->input('neden'));
             $this->flash('success', $no . ' reddedildi; geceler serbest bırakıldı.');
         } catch (ValidationException $e) {
-            $this->flash('danger', $e->getMessage());
+            return $this->backWithInput($request, 'ret-' . $no, $e, '/panel/rezervasyonlar');
         }
 
-        return $this->redirect($this->safePath($request->input('donus'), '/panel/rezervasyonlar'));
+        return $this->redirect($this->returnPath($request, '/panel/rezervasyonlar'));
     }
 
     /** FR-30: yalnızca kendi ilanlarının doluluk ve gelir raporu; bonus: CSV. */
@@ -368,6 +392,7 @@ final class HostController extends Controller
             'title' => 'Doluluk ve gelir raporu',
             'report' => $report,
             'errors' => $errors,
+            'input' => ['baslangic' => $request->query('baslangic'), 'bitis' => $request->query('bitis')],
             'action' => '/panel/rapor',
             'scope' => 'Yalnızca kendi ilanlarınız',
         ]);
@@ -527,7 +552,8 @@ final class HostController extends Controller
         }
         $ay = is_string($values['ay'] ?? null) ? $values['ay'] : '';
         $today = $this->clock->today();
-        [$year, $month] = preg_match('/^(\d{4})-(\d{2})$/', $ay, $m)
+        // Geçersiz ay (ör. 2026-00, 2026-13) bu ayı gösterir; ilan sayfasındaki takvimle aynı kural (H-06).
+        [$year, $month] = preg_match('/^(\d{4})-(\d{2})$/', $ay, $m) && (int) $m[2] >= 1 && (int) $m[2] <= 12
             ? [(int) $m[1], (int) $m[2]]
             : [(int) $today->format('Y'), (int) $today->format('n')];
 
@@ -539,6 +565,8 @@ final class HostController extends Controller
             'unitId' => $unitId,
             'month' => sprintf('%04d-%02d', $year, $month),
             'calendar' => $unitId > 0 ? $this->availability->monthCalendar($unitId, $year, $month) : null,
+            'csvMaxRows' => $this->calendarImport->maxRows(),
+            'csvMaxKb' => intdiv($this->calendarImport->maxBytes(), 1024),
             'errors' => $errors,
             'old' => $values,
         ], $status);
@@ -568,6 +596,25 @@ final class HostController extends Controller
         } catch (InvalidArgumentException) {
             throw ValidationException::single($field, 'Geçerli bir tarih seçin.');
         }
+    }
+
+    /**
+     * Seçim alanı: boş gelirse varsayılan seçenek. Listede olmayan bir değer gönderilirse sessizce varsayılana
+     * dönülmez (ör. takvimde geçersiz durum geceleri açardı); anlaşılır bir hata verilir (H-08).
+     *
+     * @template T of BackedEnum
+     * @param class-string<T> $enum
+     * @param T $default
+     * @return T
+     */
+    private function choice(Request $request, string $field, string $enum, BackedEnum $default): BackedEnum
+    {
+        $value = trim($request->input($field));
+        if ($value === '') {
+            return $default;
+        }
+
+        return $enum::tryFrom($value) ?? throw ValidationException::single($field, 'Listeden geçerli bir seçenek seçin.');
     }
 
     private function decimal(string $value, string $field): int
