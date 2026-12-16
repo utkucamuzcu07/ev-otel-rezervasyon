@@ -47,34 +47,60 @@ final class ArchitectureTest extends TestCase
     {
         // Görünüm, controller'ın verdiği DTO'ları (App\Service\Dto\...) gösterir; servis, depo veya veritabanı çağırmaz.
         foreach (self::sources('views') as $file => $code) {
-            self::assertDoesNotMatchRegularExpression('/Repository|JsonDatabase|\bPDO\b|Container|\w+Service\b/', $code, $file);
+            self::assertDoesNotMatchRegularExpression('/Repository|JsonDatabase|MySqlDatabase|\bPDO\b|Container|\w+Service\b/', $code, $file);
         }
     }
 
     public function testServicesDependOnRepositoryInterfacesOnly(): void
     {
         foreach (self::sources('src/Service') as $file => $code) {
-            self::assertDoesNotMatchRegularExpression('/^use App\\\\Repository\\\\Json\\\\/m', $code, $file . ': depo uygulamasına değil arayüzüne bağımlı olmalı');
+            self::assertDoesNotMatchRegularExpression('/^use App\\\\Repository\\\\(Json|MySql)\\\\/m', $code, $file . ': depo uygulamasına değil arayüzüne bağımlı olmalı');
             self::assertDoesNotMatchRegularExpression('/^use App\\\\(Controller|Core\\\\(Request|Response|Session))\\b/m', $code, $file . ': servis HTTP katmanını bilmez');
         }
     }
 
-    public function testNoDatabaseDriverInPhaseTwo(): void
+    public function testOnlyTheMySqlLayerUsesPdo(): void
     {
-        // Aşama 2: veriler JSON dosyalarındadır; PDO/MySQL katmanı Aşama 3'te eklenecek.
         foreach (self::sources('src') as $file => $code) {
+            if (str_starts_with($file, 'src/Repository/MySql/')) {
+                continue;
+            }
             self::assertDoesNotMatchRegularExpression('/use PDO|new PDO|PDO::|PDOException|PDOStatement/', $code, $file);
         }
     }
 
-    public function testEveryRepositoryInterfaceHasAJsonImplementation(): void
+    public function testServicesDoNoDirectFileOrDatabaseIo(): void
+    {
+        // Servis iş kuralıdır; dosya G/Ç'si App\Support\FileStore, veri erişimi Repository üzerinden yapılır.
+        foreach (self::sources('src/Service') as $file => $code) {
+            self::assertDoesNotMatchRegularExpression('/\b(file_get_contents|file_put_contents|fopen)\s*\(|\bPDO\b/', $code, $file . ': servis doğrudan dosya/PDO kullanmaz');
+        }
+    }
+
+    public function testSqlTextLivesOnlyInTheMySqlLayer(): void
+    {
+        // Büyük harfli SQL deyimi yalnızca src/Repository/MySql/ içinde olabilir (Migrator ve MySqlDatabase da burada).
+        // Tırnak içinde başlayan deyimleri ('SELECT ...', "UPDATE ...") arar; düz Türkçe/İngilizce metinle karışmaz.
+        foreach (self::sources('src') as $file => $code) {
+            if (str_starts_with($file, 'src/Repository/MySql/')) {
+                continue;
+            }
+            self::assertDoesNotMatchRegularExpression(
+                '/[\'"`]\s*(SELECT\s|INSERT\s+INTO\s|UPDATE\s+\w+\s+SET\s|DELETE\s+FROM\s)/',
+                $code,
+                $file . ': SQL yalnızca src/Repository/MySql/ içinde yazılır'
+            );
+        }
+    }
+
+    public function testEveryRepositoryInterfaceHasAJsonAndAMySqlImplementation(): void
     {
         $interfaces = glob(self::ROOT . '/src/Repository/*Interface.php') ?: [];
         self::assertNotEmpty($interfaces);
         foreach ($interfaces as $path) {
             $interface = 'App\\Repository\\' . basename($path, '.php');
             $base = str_replace(['RepositoryInterface', 'Interface'], ['Repository', ''], basename($path, '.php'));
-            foreach (['Json'] as $driver) {
+            foreach (['Json', 'MySql'] as $driver) {
                 $class = 'App\\Repository\\' . $driver . '\\' . $driver . $base;
                 self::assertTrue(class_exists($class), $class . ' bulunamadı');
                 self::assertTrue((new ReflectionClass($class))->implementsInterface($interface), $class . ' ' . $interface . ' arayüzünü uygulamalı');

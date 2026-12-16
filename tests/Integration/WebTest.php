@@ -80,7 +80,24 @@ final class WebTest extends AppTestCase
         self::assertSame(200, $response->status);
         self::assertStringContainsString('Konaklamanızı bulun', $response->body);
         self::assertStringContainsString('Öne çıkan konaklamalar', $response->body);
+        self::assertStringContainsString('/assets/bootstrap.min.css', $response->body);
+        self::assertStringContainsString('/assets/bootstrap.bundle.min.js', $response->body);
+        self::assertStringContainsString('<link rel="icon" href="data:,">', $response->body);
+        self::assertStringNotContainsString('https://cdn.jsdelivr.net', $response->body);
+        self::assertStringNotContainsString('https://fonts.googleapis.com', $response->body);
+        self::assertFileExists(dirname(__DIR__, 2) . '/public/assets/bootstrap.min.css');
+        self::assertFileExists(dirname(__DIR__, 2) . '/public/assets/bootstrap.bundle.min.js');
         self::assertGreaterThanOrEqual(10, count($this->c->units()->all()), 'AC-29: en az 10 birim');
+    }
+
+    #[Group('NFR-14')]
+    public function testSecurityHeadersAreSent(): void
+    {
+        $response = $this->get('/');
+
+        self::assertSame('nosniff', $response->headers['X-Content-Type-Options'] ?? null);
+        self::assertSame('DENY', $response->headers['X-Frame-Options'] ?? null);
+        self::assertSame('same-origin', $response->headers['Referrer-Policy'] ?? null);
     }
 
     #[Group('NFR-14')]
@@ -258,6 +275,20 @@ final class WebTest extends AppTestCase
         self::assertSame(200, $response->status);
         self::assertStringContainsString('class="takvim"', $response->body);
         self::assertStringNotContainsString('<html', $response->body, 'Parça tam sayfa değildir');
+        self::assertStringContainsString('⟳ 10:00:00', $response->body, 'Saat ClockInterface üzerinden gelir');
+        self::assertStringContainsString('bugun" role="gridcell" title="01.11.2026', $response->body);
+
+        // Takvim kısmi yenileme adresleri JS içinde &amp; ile çift kaçışlanmaz
+        $detailPage = $this->get('/ilan/1', ['birim' => '1', 'ay' => '2026-12']);
+        self::assertSame(200, $detailPage->status);
+        self::assertStringContainsString('"/parca/takvim?birim=1&ay=2026-12"', $detailPage->body);
+        self::assertStringNotContainsString('/parca/takvim?birim=1&amp;ay=', $detailPage->body);
+
+        $this->loginAs('ayse@evotel.test');
+        $hostCalPage = $this->get('/panel/takvim', ['ilan' => '1', 'birim' => '1', 'ay' => '2026-12']);
+        self::assertSame(200, $hostCalPage->status);
+        self::assertStringContainsString('"/parca/takvim?birim=1&ay=2026-12&fiyat=1"', $hostCalPage->body);
+        self::assertStringNotContainsString('&amp;fiyat=1', $hostCalPage->body);
     }
 
     #[Group('FR-06')]
@@ -288,7 +319,7 @@ final class WebTest extends AppTestCase
     public function testIdleSessionTimesOut(): void
     {
         $this->loginAs('ali@evotel.test');
-        $_SESSION['_last_activity'] = $this->clock->now()->modify('-31 minutes')->getTimestamp();
+        $_SESSION['_last_activity'] = $this->clock->now()->modify('-61 minutes')->getTimestamp();
 
         $response = $this->get('/rezervasyonlarim');
 
@@ -307,13 +338,13 @@ final class WebTest extends AppTestCase
         $lastAction = $this->clock->now()->getTimestamp();
 
         // Sekme açık kalır: bildirim sayacı kendiliğinden yenilenir, kullanıcı hiçbir şey yapmaz.
-        foreach ([10, 20, 30] as $minute) {
+        foreach ([10, 20, 30, 40, 50, 60] as $minute) {
             $this->clock->advance('+10 minutes');
             self::assertSame(200, $this->get('/parca/bildirim-sayaci')->status, $minute . '. dakikada oturum henüz açık');
             self::assertSame($lastAction, $_SESSION['_last_activity'], 'Sayfa bölümü isteği süreyi uzatmaz');
         }
         $this->clock->advance('+1 minute');
-        self::assertSame(401, $this->get('/parca/bildirim-sayaci')->status, '31. dakikada oturum kapanır');
+        self::assertSame(401, $this->get('/parca/bildirim-sayaci')->status, '61. dakikada oturum kapanır');
         self::assertArrayNotHasKey('user_id', $_SESSION);
 
         // Kullanıcının kendi açtığı sayfa ise süreyi yeniler.
@@ -331,7 +362,7 @@ final class WebTest extends AppTestCase
     public function testTimedOutBackgroundRequestGets401InsteadOfTheLoginPage(): void
     {
         $this->loginAs('ali@evotel.test');
-        $_SESSION['_last_activity'] = $this->clock->now()->modify('-31 minutes')->getTimestamp();
+        $_SESSION['_last_activity'] = $this->clock->now()->modify('-61 minutes')->getTimestamp();
         $fragment = $this->get('/parca/bildirim-sayaci');
         self::assertSame(401, $fragment->status);
         self::assertSame('Oturum gerekli.', $fragment->body, 'Bölümün içine giriş sayfası basılmaz');
@@ -340,13 +371,13 @@ final class WebTest extends AppTestCase
         self::assertStringContainsString('Oturumunuz uzun süre işlem yapılmadığı için kapatıldı', $this->get('/giris')->body);
 
         $this->loginAs('ali@evotel.test');
-        $_SESSION['_last_activity'] = $this->clock->now()->modify('-31 minutes')->getTimestamp();
+        $_SESSION['_last_activity'] = $this->clock->now()->modify('-61 minutes')->getTimestamp();
         $api = $this->get('/api/musaitlik', ['birim' => '1', 'giris' => '2027-05-19', 'cikis' => '2027-05-22', 'kisi' => '1']);
         self::assertSame(401, $api->status);
         self::assertSame('Oturum gerekli.', $this->json($api)['hata'], 'JSON uç noktası hatayı JSON olarak verir');
 
         $this->loginAs('ali@evotel.test');
-        $_SESSION['_last_activity'] = $this->clock->now()->modify('-31 minutes')->getTimestamp();
+        $_SESSION['_last_activity'] = $this->clock->now()->modify('-61 minutes')->getTimestamp();
         $fetch = $this->fetchPost('/favori/1', ['donus' => '/ilan/1']);
         self::assertSame(401, $fetch->status);
         self::assertArrayNotHasKey('Location', $fetch->headers);
@@ -387,6 +418,30 @@ final class WebTest extends AppTestCase
         self::assertStringContainsString($wasFavorite ? '♡ Favori' : '♥ Favoride', $response->body);
         self::assertStringContainsString('name="donus" value="/ilan/1"', $response->body, 'Yeni düğme de aynı sayfaya döner');
         self::assertSame(!$wasFavorite, in_array(1, $this->c->favoriteService()->propertyIds((int) $ali->id), true));
+    }
+
+    /** Canlı arama parçalarındaki formlar dönüş adresi olarak parça yolunu değil gerçek sayfa yolunu taşır. */
+    #[Group('FR-06')]
+    #[Group('FR-19')]
+    #[Group('FR-29')]
+    #[Group('NFR-06')]
+    public function testLiveSearchFragmentsKeepPageReturnUrls(): void
+    {
+        $this->loginAs('ali@evotel.test');
+        $searchFragment = $this->get('/parca/arama', ['konum' => 'Trabzon']);
+        self::assertSame(200, $searchFragment->status);
+        self::assertStringContainsString('name="donus" value="/ara"', $searchFragment->body);
+        self::assertStringNotContainsString('/parca/arama', $searchFragment->body);
+
+        $favoriteRedirect = $this->post('/favori/1', ['donus' => '/parca/arama?konum=Trabzon']);
+        self::assertSame(303, $favoriteRedirect->status);
+        self::assertSame('/favoriler', $favoriteRedirect->headers['Location']);
+
+        $this->loginAs('yonetici@evotel.test');
+        $usersFragment = $this->get('/parca/kullanicilar', ['q' => 'can']);
+        self::assertSame(200, $usersFragment->status);
+        self::assertStringContainsString('name="donus" value="/yonetim/kullanicilar?q=can"', $usersFragment->body);
+        self::assertStringNotContainsString('/parca/kullanicilar', $usersFragment->body);
     }
 
     /** Sayfa bölümü hatayı da bölüm olarak döndürür; tam hata sayfası (menü, alt bilgi) bölümün içine basılmaz. */
@@ -501,5 +556,340 @@ final class WebTest extends AppTestCase
         foreach ($data['alternatifler'] as $alternative) {
             self::assertSame($booked->nights(), $this->range($alternative['giris'], $alternative['cikis'])->nights(), 'Aynı uzunlukta');
         }
+    }
+
+    /**
+     * Hata kaydı H-01 (docs/hata-kayitlari.md): "müsait değil" yanıtı hangi gecelerin dolu olduğunu söyler;
+     * dolu bir konaklamanın çıkış günü listede yer almaz (yeni girişe açıktır). JSON ucu ve önizleme sayfası.
+     */
+    #[Group('BR-13')]
+    #[Group('FR-10')]
+    #[Group('FR-36')]
+    public function testUnavailableAnswerNamesTheTakenNights(): void
+    {
+        $booked = null;
+        foreach ($this->c->reservations()->all() as $reservation) {
+            if ($reservation->status === \App\Model\ReservationStatus::Onaylandi && $reservation->checkIn > $this->clock->today() && $reservation->nights() >= 2) {
+                $booked = $reservation;
+                break;
+            }
+        }
+        self::assertNotNull($booked, 'Örnek veride gelecekte en az 2 gecelik onaylı rezervasyon var');
+        $in = $booked->checkIn->modify('+1 day');
+        $out = $booked->checkOut->modify('+1 day');
+        $expected = [];
+        for ($night = $in; $night < $booked->checkOut; $night = $night->modify('+1 day')) {
+            $expected[] = $night->format('Y-m-d');
+        }
+        $query = ['birim' => (string) $booked->unitId, 'giris' => $in->format('Y-m-d'), 'cikis' => $out->format('Y-m-d'), 'kisi' => '1'];
+
+        $data = $this->json($this->get('/api/musaitlik', $query));
+        self::assertFalse($data['musait']);
+        self::assertSame($expected, array_column($data['dolu_geceler'], 'tarih'));
+        self::assertNotContains($booked->checkOut->format('Y-m-d'), array_column($data['dolu_geceler'], 'tarih'), 'Çıkış günü dolu sayılmaz');
+
+        $this->loginAs('selin@evotel.test');
+        $page = $this->get('/rezervasyon/onizleme', $query);
+        self::assertStringContainsString('Dolu gece', $page->body);
+        self::assertStringContainsString($in->format('d.m.Y'), $page->body);
+    }
+
+    private function customerReservationNumber(string $email): string
+    {
+        $user = $this->c->users()->findByEmail($email);
+        self::assertNotNull($user);
+        $list = $this->c->reservations()->findByCustomer((int) $user->id);
+        self::assertNotEmpty($list, 'Örnek veride müşterinin rezervasyonu var');
+
+        return $list[0]->number;
+    }
+
+    /**
+     * Kısmi yenileme (ödev 5. bölüm): rezervasyon durumu JSON olarak alınır. Yalnızca müşterisi, ilgili ilan
+     * sahibi ve yönetici görebilir; hata durumları da JSON döner ki sayfa anlaşılır bir uyarı gösterebilsin.
+     * Bu istekler kullanıcı işlemi sayılmaz (oturum zaman aşımını ertelemez).
+     */
+    #[Group('FR-32')]
+    #[Group('FR-34')]
+    #[Group('NFR-03')]
+    #[Group('NFR-15')]
+    public function testReservationStatusIsServedAsJsonToAllowedUsersOnly(): void
+    {
+        $number = $this->customerReservationNumber('ali@evotel.test');
+        $path = '/api/rezervasyon/' . $number . '/durum';
+
+        self::assertSame(401, $this->get($path)->status, 'Oturum yoksa 401');
+        self::assertFalse($this->json($this->get($path))['basarili']);
+
+        $this->loginAs('ali@evotel.test');
+        $before = $_SESSION['_last_activity'];
+        $this->clock->advance('+5 minutes');
+        $data = $this->json($this->get($path));
+        self::assertTrue($data['basarili']);
+        foreach (['durum', 'etiket', 'rozet', 'kalan_saniye', 'kalan_metin', 'bitis', 'mesaj', 'saat'] as $key) {
+            self::assertArrayHasKey($key, $data);
+        }
+        self::assertSame($before, $_SESSION['_last_activity'], 'Kendiliğinden yenilenen JSON isteği oturum süresini uzatmaz');
+
+        $missing = $this->get('/api/rezervasyon/RZ-YOK-000000/durum');
+        self::assertSame(404, $missing->status);
+        self::assertFalse($this->json($missing)['basarili']);
+
+        $this->loginAs('can@evotel.test');
+        $other = $this->get($path);
+        self::assertSame(403, $other->status, 'Başka müşterinin rezervasyonu görülemez');
+        self::assertFalse($this->json($other)['basarili']);
+        self::assertStringNotContainsString($number, (string) $this->json($other)['hata']);
+    }
+
+    /** Rezervasyon sayfası durum bölümünü ilk açılışta HTML olarak basar, sonra JSON ucunu çağırır. */
+    #[Group('FR-32')]
+    public function testReservationPageRendersStatusAndPollsTheJsonEndpoint(): void
+    {
+        $number = $this->customerReservationNumber('ali@evotel.test');
+        $this->loginAs('ali@evotel.test');
+
+        $html = $this->get('/rezervasyon/' . $number)->body;
+
+        self::assertStringContainsString('id="durum-bolumu"', $html);
+        self::assertStringContainsString('data-alan="etiket"', $html);
+        self::assertStringContainsString('/api/rezervasyon/' . $number . '/durum', $html);
+        self::assertStringContainsString('jsonIstegi(', $html);
+        self::assertStringNotContainsString('Yükleniyor...</div>', $html, 'İlk durum sunucuda basılır');
+    }
+
+    /**
+     * Ödev 1. bölüm: formda hata olunca anlaşılır mesaj gösterilir ve daha önce girilen geçerli değerler korunur.
+     * Tek formlu sayfalar 422 ile girilen değerlerle yeniden gösterilir.
+     */
+    #[Group('NFR-06')]
+    public function testFormErrorsKeepTheValuesTheUserTyped(): void
+    {
+        $forgot = $this->post('/parola-sifirla', ['eposta' => 'adres-degil']);
+        self::assertSame(422, $forgot->status);
+        self::assertStringContainsString('value="adres-degil"', $forgot->body);
+        self::assertStringContainsString('Geçerli bir e-posta adresi girin.', $forgot->body);
+
+        $this->loginAs('ali@evotel.test');
+        $profile = $this->post('/profil', ['ad' => 'Yeniad', 'soyad' => '']);
+        self::assertSame(422, $profile->status);
+        self::assertStringContainsString('value="Yeniad"', $profile->body, 'Geçerli girilen ad korunur');
+
+        $confirm = $this->post('/rezervasyon', [
+            'birim' => '1',
+            'giris' => '2027-06-01',
+            'cikis' => '2027-06-03',
+            'kisi' => '1',
+            'anahtar' => 'test-anahtar-123',
+            'beklenen_toplam' => '1980.00',
+            'iletisim_ad' => 'Ali Test',
+            'iletisim_telefon' => 'gecersiz',
+            'not' => 'Pencere kenarı olsun',
+            'odeme_sonucu' => 'basarisiz',
+            'kosullar' => '1',
+        ]);
+        self::assertSame(422, $confirm->status);
+        self::assertStringContainsString('value="Ali Test"', $confirm->body);
+        self::assertStringContainsString('value="Pencere kenarı olsun"', $confirm->body);
+        self::assertStringContainsString('<option value="basarisiz" selected>', $confirm->body);
+        self::assertStringContainsString('id="kosullar" name="kosullar" checked', $confirm->body);
+
+        $this->loginAs('ayse@evotel.test');
+        $host = $this->c->users()->findByEmail('ayse@evotel.test');
+        self::assertNotNull($host);
+        $property = array_values(array_filter($this->c->properties()->all(), static fn ($p): bool => $p->ownerId === $host->id))[0];
+        $units = $this->c->units()->findByProperty((int) $property->id);
+        $unitId = (string) $units[0]->id;
+
+        $pricing = $this->post('/panel/ilan/' . $property->id . '/fiyat', [
+            'islem' => 'sezon',
+            'ad' => 'Kış tatili',
+            'baslangic' => '2027-03-10',
+            'bitis' => '2027-03-01',
+            'yuzde' => '25',
+            'oncelik' => '3',
+            'birim' => $unitId,
+        ]);
+        self::assertSame(422, $pricing->status);
+        self::assertStringContainsString('value="Kış tatili"', $pricing->body);
+        self::assertStringContainsString('value="2027-03-10"', $pricing->body);
+        self::assertStringContainsString('value="2027-03-01"', $pricing->body);
+        self::assertStringContainsString('value="25"', $pricing->body);
+        self::assertStringContainsString('value="3"', $pricing->body);
+        self::assertStringContainsString('<option value="' . $unitId . '" selected>', $pricing->body);
+
+        $photo = $this->post('/panel/ilan/' . $property->id . '/fotograflar', ['islem' => 'yukle', 'birim' => $unitId]);
+        self::assertSame(422, $photo->status);
+        self::assertStringContainsString('<option value="' . $unitId . '" selected>', $photo->body);
+
+        $report = $this->get('/panel/rapor', ['baslangic' => '2026-11-20', 'bitis' => '2026-11-10']);
+        self::assertSame(200, $report->status);
+        self::assertStringContainsString('Bitiş tarihi başlangıçtan önce olamaz.', $report->body);
+        self::assertStringContainsString('value="2026-11-20"', $report->body);
+        self::assertStringContainsString('value="2026-11-10"', $report->body);
+    }
+
+    /**
+     * Satır içi formlar (yönetici listeleri, ret ve iptal nedeni): hata olunca POST-Redirect-GET bozulmaz.
+     * Yanıt yönlendirmedir; formun bulunduğu sayfada girilen değer ve alan hatası gösterilir. Sayfa yenilenince
+     * işlem tekrarlanmaz ve eski değer kaybolur (tek seferlik).
+     */
+    #[Group('NFR-06')]
+    #[Group('BR-10')]
+    public function testInlineFormErrorRedirectsBackKeepingTheTypedValue(): void
+    {
+        $this->loginAs('yonetici@evotel.test');
+        $customer = $this->c->users()->findByEmail('can@evotel.test');
+        self::assertNotNull($customer);
+        $back = '/yonetim/kullanicilar?q=can';
+
+        $response = $this->post('/yonetim/kullanici/' . $customer->id . '/durum', ['durum' => 'kisitli', 'neden' => 'kısa', 'donus' => $back]);
+
+        self::assertSame(303, $response->status, 'Hatada da yönlendirme (PRG)');
+        self::assertStringEndsWith($back, $response->headers['Location']);
+        $page = $this->get('/yonetim/kullanicilar', ['q' => 'can'])->body;
+        self::assertStringContainsString('value="kısa"', $page, 'Girilen neden korunur');
+        self::assertStringContainsString('Neden 5-500 karakter olmalıdır.', $page);
+        self::assertStringContainsString('is-invalid', $page);
+        self::assertSame(\App\Model\UserStatus::Aktif, $this->c->users()->findById((int) $customer->id)?->status, 'Kayıt değişmez');
+
+        $again = $this->get('/yonetim/kullanicilar', ['q' => 'can'])->body;
+        self::assertStringNotContainsString('value="kısa"', $again, 'Değer yalnızca bir kez gösterilir');
+
+        $fragmentBack = $this->post('/yonetim/kullanici/' . $customer->id . '/durum', ['durum' => 'kisitli', 'neden' => 'kısa', 'donus' => '/parca/kullanicilar?q=can']);
+        self::assertStringEndsWith('/yonetim/kullanicilar', $fragmentBack->headers['Location'], 'Parça adresi dönüş adresi olamaz');
+        $this->get('/yonetim/kullanicilar'); // oturumdaki tek seferlik form hatasını tüket
+
+        $invalidStatus = $this->post('/yonetim/kullanici/' . $customer->id . '/durum', ['durum' => 'yasakli', 'neden' => 'Geçerli bir neden', 'donus' => $back]);
+        self::assertSame(303, $invalidStatus->status);
+        $statusPage = $this->get('/yonetim/kullanicilar', ['q' => 'can'])->body;
+        self::assertStringContainsString('Geçersiz durum.', $statusPage);
+        self::assertStringContainsString('<select name="durum" class="form-select is-invalid"', $statusPage);
+    }
+
+    /** İptal nedeni hatalıysa iptal formuna dönülür ve yazılan neden korunur; rezervasyon iptal edilmez. */
+    #[Group('NFR-06')]
+    #[Group('FR-17')]
+    public function testCancelFormKeepsTheReasonOnError(): void
+    {
+        $guest = $this->c->users()->findByEmail('ali@evotel.test');
+        self::assertNotNull($guest);
+        $unit = $this->c->units()->all()[0];
+        $reservation = $this->bookAndPay((int) $guest->id, $unit, '2027-09-14', '2027-09-16');
+        $this->loginAs('ali@evotel.test');
+        $reason = str_repeat('a', 501);
+
+        $response = $this->post('/rezervasyon/' . $reservation->number . '/iptal', ['neden' => $reason]);
+
+        self::assertSame(303, $response->status);
+        self::assertStringEndsWith('/rezervasyon/' . $reservation->number . '/iptal', $response->headers['Location']);
+        $page = $this->get('/rezervasyon/' . $reservation->number . '/iptal')->body;
+        self::assertStringContainsString('value="' . $reason . '"', $page);
+        self::assertStringContainsString('İptal nedeni en çok 500 karakter olabilir.', $page);
+        self::assertSame(\App\Model\ReservationStatus::Onaylandi, $this->c->reservations()->findByNumber($reservation->number)?->status);
+    }
+
+    /**
+     * Hata kaydı H-05: adres çubuğunda dizi biçimli bir değer (ör. ?puan[]=1) sayfaya "Array to string conversion"
+     * uyarısını dosya yoluyla basıyordu. Artık sayfa normal açılır, seçeneklerden hiçbiri seçili gelmez.
+     */
+    #[Group('NFR-10')]
+    #[Group('NFR-06')]
+    public function testArrayValuesInTheQueryStringDoNotLeakWarnings(): void
+    {
+        $search = $this->get('/ara', ['puan' => ['1'], 'tur' => ['a' => ['b' => '1']], 'sirala' => ['x']]);
+        self::assertSame(200, $search->status);
+        self::assertStringNotContainsString('Array to string', $search->body);
+
+        $this->loginAs('yonetici@evotel.test');
+        foreach (['/yonetim/kullanicilar' => ['rol' => ['1'], 'durum' => ['1']], '/yonetim/ilanlar' => ['durum' => ['1']]] as $path => $query) {
+            $page = $this->get($path, $query);
+            self::assertSame(200, $page->status, $path);
+            self::assertStringNotContainsString('Array to string', $page->body, $path);
+        }
+    }
+
+    /** Hata kaydı H-06: ilan sahibinin takviminde geçersiz ay (2026-00, 2026-13) sunucu hatası vermez; bu ay gösterilir. */
+    #[Group('FR-22')]
+    public function testHostCalendarShowsThisMonthForAnInvalidMonth(): void
+    {
+        $this->loginAs('ayse@evotel.test');
+        foreach (['2026-00', '2026-13', '2026-99'] as $month) {
+            $page = $this->get('/panel/takvim', ['ay' => $month]);
+            self::assertSame(200, $page->status, $month);
+            self::assertStringContainsString('Kasım 2026', $page->body, $month);
+        }
+        self::assertStringContainsString('Ocak 2027', $this->get('/panel/takvim', ['ay' => '2027-01'])->body);
+    }
+
+    /**
+     * Hata kaydı H-08: listede olmayan bir seçim değeri sessizce varsayılana dönüyordu; takvimde geçersiz durum
+     * gönderilince kapatılan geceler açılıyordu. Artık hata verilir ve kayıt değişmez.
+     */
+    #[Group('FR-22')]
+    #[Group('NFR-06')]
+    public function testUnknownChoiceValuesAreRejectedInsteadOfDefaulted(): void
+    {
+        $this->loginAs('ayse@evotel.test');
+        $host = $this->c->users()->findByEmail('ayse@evotel.test');
+        self::assertNotNull($host);
+        $property = array_values(array_filter($this->c->properties()->all(), static fn ($p): bool => $p->ownerId === $host->id))[0];
+        $unit = $this->c->units()->findByProperty((int) $property->id)[0];
+        $form = ['ilan' => (string) $property->id, 'birim' => (string) $unit->id, 'baslangic' => '2027-02-01', 'bitis' => '2027-02-03', 'fiyat' => ''];
+        self::assertSame(303, $this->post('/panel/takvim', ['durum' => 'kapali'] + $form)->status);
+        $closed = $this->rawTable('calendar_entries');
+
+        $response = $this->post('/panel/takvim', ['durum' => 'herkese-acik'] + $form);
+
+        self::assertSame(422, $response->status);
+        self::assertStringContainsString('Listeden geçerli bir seçenek seçin.', $response->body);
+        self::assertSame($closed, $this->rawTable('calendar_entries'), 'Kapatılan geceler açılmaz');
+
+        $tax = $this->post('/panel/ilan/' . $property->id . '/fiyat', ['islem' => 'vergi', 'ad' => 'Konaklama vergisi', 'tur' => 'bagis', 'hesap' => 'yuzde', 'deger' => '2']);
+        self::assertSame(422, $tax->status);
+        self::assertStringContainsString('Listeden geçerli bir seçenek seçin.', $tax->body);
+        $unitForm = $this->post('/panel/ilan/' . $property->id . '/odalar', [
+            'birim_id' => (string) $unit->id,
+            'ad' => $unit->name,
+            'oda_tipi' => $unit->roomType->value,
+            'kapasite' => (string) $unit->capacity,
+            'fiyat' => '1000',
+            'durum' => 'gizli',
+        ]);
+        self::assertSame(422, $unitForm->status);
+        self::assertStringContainsString('Listeden geçerli bir seçenek seçin.', $unitForm->body);
+    }
+
+    /**
+     * Bonus (oturum zaman aşımı, 60 dakika): sayfanın altındaki sayaç kalan süreyi gösterir. Sayfa yenilenince ve
+     * sayfada tıklanınca (POST /api/oturum) süre yeniden başlar; GET /api/oturum yalnızca kalan süreyi söyler,
+     * süreyi uzatmaz. Sayaç sıfıra indiğinde sunucu da oturumu kapatır.
+     */
+    #[Group('NFR-15')]
+    public function testSessionCounterShowsTheTimeLeftAndAClickRestartsIt(): void
+    {
+        self::assertStringNotContainsString('id="oturum-sayaci"', $this->get('/')->body, 'Misafirde sayaç yok');
+        $this->loginAs('ali@evotel.test');
+        $page = $this->get('/rezervasyonlarim')->body;
+        self::assertStringContainsString('data-kalan="3600"', $page);
+        self::assertStringContainsString('60:00', $page);
+
+        $this->clock->advance('+20 minutes');
+        $status = $this->get('/api/oturum');
+        self::assertSame(2400, $this->json($status)['kalan_saniye'], 'Sorgu süreyi uzatmaz');
+
+        $click = $this->post('/api/oturum', []);
+        self::assertSame(200, $click->status);
+        self::assertSame(3600, $this->json($click)['kalan_saniye'], 'Tıklama süreyi yeniden başlatır');
+        self::assertSame($this->clock->now()->getTimestamp(), $_SESSION['_last_activity']);
+        self::assertSame(419, $this->post('/api/oturum', [], false)->status, 'Jetonsuz istek süreyi uzatamaz');
+
+        // Sınır: 60. dakikada açık, 61. dakikada kapalı
+        $this->clock->advance('+60 minutes');
+        self::assertSame(0, $this->json($this->get('/api/oturum'))['kalan_saniye']);
+        $this->clock->advance('+1 minute');
+        self::assertSame(401, $this->get('/api/oturum')->status);
+        self::assertArrayNotHasKey('user_id', $_SESSION);
+        self::assertStringContainsString('Oturumunuz uzun süre işlem yapılmadığı için kapatıldı', $this->get('/giris')->body);
     }
 }
