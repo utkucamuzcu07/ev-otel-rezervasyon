@@ -6,7 +6,7 @@ namespace App\Repository;
 
 /**
  * Yedekleme sözleşmesi (NFR-09). Depodaki tüm tabloların tutarlı anlık görüntüsünü alır ve geri yükler.
- * Yedek biçimi depodan bağımsızdır (tablo => satırlar); Aşama 3'te MySQL uygulaması da aynı biçimi kullanacağı için bir depodan alınan yedek
+ * JSON ve MySQL uygulamaları aynı biçimi (tablo => satırlar) kullandığı için bir depodan alınan yedek
  * diğerine de yüklenebilir.
  */
 interface DataSnapshotInterface
