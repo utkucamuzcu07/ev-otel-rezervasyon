@@ -94,10 +94,17 @@ final class LoggingAndAuditTest extends AppTestCase
         $kernel = new Kernel($this->c);
         $this->user(); // depo dolu: ilk istekte örnek veri yüklenmez
         // Hata enjeksiyonu: ilan tablosu okunamaz hâle getirilir
-        file_put_contents($this->dir . '/data/properties.json', '{bozuk');
+        if ($this->usesMySql()) {
+            $this->c->mysqlDatabase()->exec('RENAME TABLE properties TO properties_gizli');
+        } else {
+            file_put_contents($this->dir . '/data/properties.json', '{bozuk');
+        }
         try {
             $response = $kernel->handle(new Request('GET', '/'));
         } finally {
+            if ($this->usesMySql()) {
+                $this->c->mysqlDatabase()->exec('RENAME TABLE properties_gizli TO properties');
+            }
             $_SESSION = [];
         }
 

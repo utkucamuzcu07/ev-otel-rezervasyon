@@ -15,6 +15,7 @@ use App\Model\ModerationStatus;
 use App\Model\PropertyStatus;
 use App\Model\Role;
 use App\Model\UserStatus;
+use App\Service\AnalyticsService;
 use App\Service\AuditService;
 use App\Service\ComplaintService;
 use App\Service\ConsistencyAuditService;
@@ -40,6 +41,7 @@ final class AdminController extends Controller
         private readonly ComplaintService $complaints,
         private readonly ReviewService $reviews,
         private readonly ReportService $reports,
+        private readonly AnalyticsService $analytics,
         private readonly AuditService $audit,
         private readonly ScheduledTaskService $task,
         private readonly ConsistencyAuditService $consistency,
@@ -87,6 +89,8 @@ final class AdminController extends Controller
     public function usersFragment(Request $request): Response
     {
         $this->session->close();
+        $query = http_build_query($request->query);
+        $this->view->share('currentUrl', '/yonetim/kullanicilar' . ($query !== '' ? '?' . $query : ''));
 
         return $this->fragment('admin/_users_table', ['page' => $this->userPage($request), 'q' => $request->query]);
     }
@@ -101,10 +105,10 @@ final class AdminController extends Controller
             $this->users->setStatus($this->userId(), (int) $id, $status, $request->input('neden'));
             $this->flash('success', 'Hesap durumu güncellendi.');
         } catch (ValidationException $e) {
-            $this->flash('danger', $e->getMessage());
+            return $this->backWithInput($request, 'kullanici-' . $id, $e, '/yonetim/kullanicilar');
         }
 
-        return $this->redirect('/yonetim/kullanicilar');
+        return $this->redirect($this->returnPath($request, '/yonetim/kullanicilar'));
     }
 
     public function properties(Request $request): Response
@@ -132,10 +136,10 @@ final class AdminController extends Controller
             $count = $this->properties->removeByAdmin($this->userId(), (int) $id, $request->input('neden'));
             $this->flash('success', sprintf('İlan kaldırıldı. %d gelecek rezervasyon iptal edildi ve ödenen tutarların tamamı iade edildi.', $count));
         } catch (ValidationException $e) {
-            $this->flash('danger', $e->getMessage());
+            return $this->backWithInput($request, 'ilan-' . $id, $e, '/yonetim/ilanlar');
         }
 
-        return $this->redirect('/yonetim/ilanlar');
+        return $this->redirect($this->returnPath($request, '/yonetim/ilanlar'));
     }
 
     public function complaints(Request $request): Response
@@ -160,10 +164,10 @@ final class AdminController extends Controller
             $this->complaints->update($this->userId(), (int) $id, $status, $request->input('not'));
             $this->flash('success', 'Şikâyet güncellendi.');
         } catch (ValidationException $e) {
-            $this->flash('danger', $e->getMessage());
+            return $this->backWithInput($request, 'sikayet-' . $id, $e, '/yonetim/sikayetler');
         }
 
-        return $this->redirect('/yonetim/sikayetler');
+        return $this->redirect($this->returnPath($request, '/yonetim/sikayetler'));
     }
 
     public function reviews(Request $request): Response
@@ -188,10 +192,10 @@ final class AdminController extends Controller
             $this->reviews->moderate($this->userId(), (int) $id, $status, $request->input('neden'));
             $this->flash('success', 'Yorum denetimi kaydedildi.');
         } catch (ValidationException $e) {
-            $this->flash('danger', $e->getMessage());
+            return $this->backWithInput($request, 'yorum-' . $id, $e, '/yonetim/yorumlar');
         }
 
-        return $this->redirect('/yonetim/yorumlar');
+        return $this->redirect($this->returnPath($request, '/yonetim/yorumlar'));
     }
 
     /** FR-30: tüm ilanların doluluk ve gelir raporu; bonus: CSV. */
@@ -217,8 +221,10 @@ final class AdminController extends Controller
             'title' => 'Doluluk ve gelir raporu',
             'report' => $report,
             'errors' => $errors,
+            'input' => ['baslangic' => $request->query('baslangic'), 'bitis' => $request->query('bitis')],
             'action' => '/yonetim/rapor',
             'scope' => 'Tüm ilanlar',
+            'analytics' => $this->analytics->build($from, $to), // gelişmiş analizler (yalnızca yönetici)
         ]);
     }
 
