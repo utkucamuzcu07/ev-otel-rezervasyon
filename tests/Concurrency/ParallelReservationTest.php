@@ -11,7 +11,8 @@ use PHPUnit\Framework\Attributes\Group;
 use Tests\Support\AppTestCase;
 
 /**
- * Gerçek paralel süreçlerle eşzamanlılık (SRS 4.5). Aşama 2'de JSON deposunun dosya kilidi (flock) sınanır:
+ * Gerçek paralel süreçlerle eşzamanlılık (SRS 4.5). JSON'da dosya kilidi, MySQL'de transaction + satır kilidi
+ * (SELECT ... FOR UPDATE) sınanır; hangisi olduğu EVOTEL_TEST_STORAGE ile seçilir:
  *  T-05: 50 paralel istek, aynı birim ve aralık -> tam 1 başarı, 49 çakışma, gece sayısı = gece sayısı
  *  T-06: kısmen kesişen istekler -> tek başarı; arka arkaya istekler -> iki başarı
  *  T-10: iki süreç aynı tabloya eşzamanlı yazar -> veri bozulmaz, yazma kaybolmaz, çift kimlik olmaz
@@ -235,7 +236,9 @@ final class ParallelReservationTest extends AppTestCase
         ]);
         self::assertSame(['OK', 'OK'], $outputs);
 
-        self::assertJson($this->rawTable('notifications'), 'JSON dosyası bozulmadı');
+        if (!$this->usesMySql()) {
+            self::assertJson($this->rawTable('notifications'), 'JSON dosyası bozulmadı');
+        }
         $rows = $this->c->notifications()->findByUser($this->customerId);
         self::assertCount(80, $rows, 'Hiçbir yazma kaybolmadı');
         $ids = array_map(fn (\App\Model\Notification $n): ?int => $n->id, $rows);

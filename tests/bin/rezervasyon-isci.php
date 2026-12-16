@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Eşzamanlılık testlerinin işçi süreci (T-05, T-06, T-10).
  * Kullanım: php rezervasyon-isci.php <test-dizini> <işlem> <json-parametreler>
  * Tüm işçiler aynı anda başlasın diye verilen zamana kadar bekler.
- * Depo (JSON veri klasörü) test sürecininkiyle aynıdır (TestSettings).
+ * Depo (JSON veya MySQL) test sürecininkiyle aynıdır: ayarlar ortam değişkenlerinden okunur (TestSettings).
  */
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
