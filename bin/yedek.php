@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /*
- * NFR-09 yedekleme aracı (storage/data altındaki JSON tablolarının yedeği):
+ * NFR-09 yedekleme aracı (JSON ve MySQL deposunda aynı şekilde çalışır):
  *
  *   php bin/yedek.php                               -> yedek alır (son 7 yedek saklanır)
  *   php bin/yedek.php --liste                       -> yedekleri listeler (en yeni önce)
@@ -12,7 +12,7 @@ declare(strict_types=1);
  * Günlük yedek ayrıca bin/gorev.php tarafından otomatik alınır (o gün yedek yoksa).
  */
 
-require dirname(__DIR__) . '/vendor/autoload.php';
+require dirname(__DIR__) . '/src/bootstrap.php';
 
 $config = require dirname(__DIR__) . '/config/app.php';
 $container = App\Core\Container::fromConfig($config);
@@ -46,7 +46,7 @@ try {
     }
 
     $name = $backups->create();
-    echo "Yedek alındı: storage/backups/{$name} (son " . App\Service\BackupService::KEEP . " yedek saklanır)\n";
+    echo "Yedek alındı: storage/backups/{$name} (depo: {$container->settings->storage}; son " . App\Service\BackupService::KEEP . " yedek saklanır)\n";
 } catch (Throwable $e) {
     fwrite(STDERR, 'Yedekleme hatası: ' . $e->getMessage() . "\n");
     exit(1);
