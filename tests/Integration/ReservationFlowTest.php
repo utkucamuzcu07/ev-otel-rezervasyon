@@ -190,7 +190,7 @@ final class ReservationFlowTest extends AppTestCase
     {
         // Uygulama kontrolünü atlat (CS-12): gecelerini bırakmamış "iptal" bir kayıt, hatalı bir kodun
         // bıraktığı tutarsızlığı taklit eder. Uygulama kuralı bu kaydı engelleyici saymaz; ancak gece tablosundaki
-        // UNIQUE(unit_id, night_date) kısıtı (JSON şeması) yazmayı durdurur.
+        // UNIQUE(unit_id, night_date) kısıtı (JSON şeması ve MySQL migration'ı) yazmayı durdurur.
         $ghost = $this->c->tx()->transactional(fn () => $this->c->reservations()->createWithNights(
             new \App\Model\Reservation(
                 null,
