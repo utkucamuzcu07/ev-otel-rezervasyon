@@ -5,14 +5,20 @@
  * @var App\Core\View $view
  * @var App\Service\Dto\Report $report
  * @var array<string, string> $errors
+ * @var array<string, string> $input
  * @var string $action
  * @var string $scope
+ * @var App\Service\Dto\AnalyticsReport|null $analytics yalnızca yönetici raporunda
  * @var App\Model\User $currentUser
  */
 use App\Model\Role;
 
 $pct = fn (int $bp): string => number_format($bp / 100, 2, ',', '.') . '%';
 $query = ['baslangic' => $report->from->format('Y-m-d'), 'bitis' => $report->to->format('Y-m-d')];
+$formValues = [
+    'baslangic' => ($input['baslangic'] ?? '') !== '' ? (string) $input['baslangic'] : $query['baslangic'],
+    'bitis' => ($input['bitis'] ?? '') !== '' ? (string) $input['bitis'] : $query['bitis'],
+];
 $table = function (string $heading, array $rows) use ($view, $pct): string {
     ob_start(); ?>
     <h2 class="h6 fw-bold mt-4"><?= e($heading) ?></h2>
@@ -51,8 +57,8 @@ $table = function (string $heading, array $rows) use ($view, $pct): string {
             <a class="btn btn-outline-success btn-sm" href="<?= e($view->url($action, $query + ['csv' => '1'])) ?>">⬇️ CSV indir</a>
         </div>
         <form method="get" action="<?= e($view->url($action)) ?>" class="row g-2 align-items-end mb-3">
-            <div class="col-6 col-md-3"><label for="baslangic" class="form-label small mb-0">Başlangıç</label><input type="date" class="form-control form-control-sm<?= $view->invalid($errors, 'baslangic') ?>" id="baslangic" name="baslangic" value="<?= e($query['baslangic']) ?>"></div>
-            <div class="col-6 col-md-3"><label for="bitis" class="form-label small mb-0">Bitiş (dahil)</label><input type="date" class="form-control form-control-sm<?= $view->invalid($errors, 'bitis') ?>" id="bitis" name="bitis" value="<?= e($query['bitis']) ?>"></div>
+            <div class="col-6 col-md-3"><label for="baslangic" class="form-label small mb-0">Başlangıç</label><input type="date" class="form-control form-control-sm<?= $view->invalid($errors, 'baslangic') ?>" id="baslangic" name="baslangic" value="<?= e($formValues['baslangic']) ?>"></div>
+            <div class="col-6 col-md-3"><label for="bitis" class="form-label small mb-0">Bitiş (dahil)</label><input type="date" class="form-control form-control-sm<?= $view->invalid($errors, 'bitis') ?>" id="bitis" name="bitis" value="<?= e($formValues['bitis']) ?>"></div>
             <div class="col-12 col-md-2"><button type="submit" class="btn btn-success btn-sm w-100">Göster</button></div>
             <?php foreach ($errors as $message): ?><div class="col-12 text-danger small"><?= e($message) ?></div><?php endforeach; ?>
         </form>
@@ -86,5 +92,8 @@ $table = function (string $heading, array $rows) use ($view, $pct): string {
         <?= $table('Oda tipi bazında', $report->byRoomType) ?>
         <?= $table('Ay bazında', $report->byMonth) ?>
         <?= $table('Birim bazında', $report->byUnit) ?>
+        <?php if (isset($analytics)): // gelişmiş analizler yalnızca yönetici raporunda ?>
+            <?= $view->partial('reports/analiz', ['analytics' => $analytics]) ?>
+        <?php endif; ?>
     </div>
 </div>
