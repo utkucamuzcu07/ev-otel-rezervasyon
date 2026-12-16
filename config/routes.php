@@ -44,13 +44,15 @@ return static function (Router $r): void {
     $r->get('/posta-kutusu', [MailboxController::class, 'index']);                   // geliştirme: simüle e-postalar (yalnızca yerelden)
     $r->get('/posta-kutusu/{ileti}', [MailboxController::class, 'show']);
     $r->post('/cikis', [AuthController::class, 'logout'], 'auth');
+    $r->get('/api/oturum', [AuthController::class, 'sessionStatus'], 'auth');            // oturum sayacı: kalan süre (süreyi uzatmaz)
+    $r->post('/api/oturum', [AuthController::class, 'extendSession'], 'auth');          // oturum sayacı: sayfada tıklama süreyi yeniler
 
     // Kayıtlı müşteri
     $r->get('/rezervasyon/onizleme', [ReservationController::class, 'preview'], $guest);
     $r->post('/rezervasyon', [ReservationController::class, 'store'], $guest);
     $r->get('/rezervasyonlarim', [ReservationController::class, 'index'], $guest);
     $r->get('/rezervasyon/{no}', [ReservationController::class, 'show'], 'auth');      // müşteri, ilan sahibi, yönetici (serviste denetlenir)
-    $r->get('/parca/rezervasyon/{no}', [ReservationController::class, 'statusFragment'], 'auth');
+    $r->get('/api/rezervasyon/{no}/durum', [ReservationController::class, 'statusJson'], 'auth'); // kısmi yenileme (JSON)
     $r->post('/rezervasyon/{no}/odeme', [ReservationController::class, 'pay'], $guest);
     $r->get('/rezervasyon/{no}/iptal', [ReservationController::class, 'cancelForm'], $guest);
     $r->post('/rezervasyon/{no}/iptal', [ReservationController::class, 'cancel'], $guest);
@@ -84,6 +86,8 @@ return static function (Router $r): void {
     $r->post('/panel/ilan/{id}/fotograflar', [HostController::class, 'savePhoto'], $host);
     $r->get('/panel/takvim', [HostController::class, 'calendar'], $host);
     $r->post('/panel/takvim', [HostController::class, 'saveCalendar'], $host);
+    $r->post('/panel/takvim/csv', [HostController::class, 'importCalendarCsv'], $host);
+    $r->get('/panel/takvim/csv-ornek', [HostController::class, 'sampleCalendarCsv'], $host);
     $r->get('/panel/rezervasyonlar', [HostController::class, 'reservations'], $host);
     $r->get('/parca/panel-rezervasyonlar', [HostController::class, 'reservationsFragment'], $host);
     $r->post('/panel/rezervasyon/{no}/onayla', [HostController::class, 'approve'], $host);
